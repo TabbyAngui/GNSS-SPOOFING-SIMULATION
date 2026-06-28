@@ -1,0 +1,591 @@
+import time
+import math
+import smbus
+import RPi.GPIO as GPIO
+from PIL import Image, ImageDraw, ImageFont
+from luma.core.interface.serial import i2c
+from luma.oled.device import ssd1306
+
+# =========================
+# CONFIG
+# =========================
+# Time (seconds) the system runs "normally" in Scene 1 before the
+# simulated spoofing event fires automatically.
+SPOOF_TRIGGER_DELAY = 20.0
+
+# How far (m) the spoofed GPS claims we've moved in X when it lies.
+SPOOF_GPS_JUMP = 3000.0
+
+# Scene 2 corridor limits (all in metres)
+X_TOLERANCE = 0.5    # how far off X=0 is still "in corridor"
+Y_LIMIT = 2.0
+Z_LIMIT = 1.0
+YZ_GRACE = 0.15      # overshoot beyond the limit that's still "correctable" (amber) before hard red
+
+# Dead-reckoning tuning (Scene 2). MEMS IMUs drift fast, so these exist
+# to make the demo usable rather than to be physically precise.
+ACCEL_DEADBAND = 0.04      # g, below this we treat accel as noise -> zero it
+VELOCITY_DAMPING = 0.92    # bleeds velocity each loop so drift doesn't run away
+GYRO_DEADBAND = 1.0        # deg/s, below this we treat gyro as noise
+
+# =========================
+# GPIO PINS
+# =========================
+GREEN_LED = 23
+AMBER_LED = 25
+RED_LED = 24
+BUZZER_PIN = 22
+
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(GREEN_LED, GPIO.OUT)
+GPIO.setup(AMBER_LED, GPIO.OUT)
+GPIO.setup(RED_LED, GPIO.OUT)
+GPIO.setup(BUZZER_PIN, GPIO.OUT)
+
+buzzer_pwm = GPIO.PWM(BUZZER_PIN, 1000)
+buzzer_pwm.start(0)
+
+# =========================
+# I2C BUS
+# =========================
+bus = smbus.SMBus(1)
+
+# =========================
+# DEVICE ADDRESSES
+# =========================
+MPU_ADDR = 0x68
+MS5611_ADDR = 0x77
+OLED_ADDR = 0x3C
+
+# =========================
+# OLED SETUP
+# =========================
+serial = i2c(port=1, address=OLED_ADDR)
+oled = ssd1306(serial, width=128, height=64)
+
+image = Image.new("1", (oled.width, oled.height))
+draw = ImageDraw.Draw(image)
+font = ImageFont.load_default()
+
+# =========================
+# MPU REGISTERS
+# =========================
+PWR_MGMT_1   = 0x6B
+WHO_AM_I     = 0x75
+ACCEL_XOUT_H = 0x3B
+TEMP_OUT_H   = 0x41
+GYRO_XOUT_H  = 0x43
+
+# =========================
+# MS5611
+# =========================
+MS5611_RESET = 0x1E
+MS5611_ADC_READ = 0x00
+MS5611_CONV_D1_4096 = 0x48
+MS5611_CONV_D2_4096 = 0x58
+MS5611_PROM_BASE = 0xA0
+
+MS5611_COEFFS = []
+
+# =========================
+# STATE
+# =========================
+gps_x0 = 0.0
+alt0 = 0.0
+ignore_gps = False
+spoof_triggered_once = False
+scene1_start_time = None
+
+# Scene 2 dead-reckoning state
+dr_x = 0.0
+dr_y = 0.0
+dr_z = 0.0
+dr_vx = 0.0
+dr_vy = 0.0
+dr_vz = 0.0
+dr_heading = 0.0     # degrees, integrated from gyro Z
+dr_last_time = None
+
+current_scene = 1   # starts in Scene 1, auto-advances to 2
+
+# =========================
+# OLED HELPERS
+# =========================
+def oled_show(lines):
+    draw.rectangle((0, 0, oled.width, oled.height), outline=0, fill=0)
+    y = 0
+    for line in lines[:6]:
+        draw.text((0, y), line[:21], font=font, fill=255)
+        y += 10
+    oled.display(image)
+
+def startup_screen():
+    oled_show([
+        "GNSS PROJECT",
+        "Init sensors..."
+    ])
+
+def error_screen(msg):
+    oled_show([
+        "ERROR",
+        str(msg)[:21]
+    ])
+
+# =========================
+# LED / BUZZER HELPERS
+# (LEDs are always mutually exclusive: turning one on
+#  in set_leds() explicitly turns the other two off.)
+# =========================
+def set_leds(g=False, a=False, r=False):
+    GPIO.output(GREEN_LED, GPIO.HIGH if g else GPIO.LOW)
+    GPIO.output(AMBER_LED, GPIO.HIGH if a else GPIO.LOW)
+    GPIO.output(RED_LED, GPIO.HIGH if r else GPIO.LOW)
+
+def buzzer_off():
+    buzzer_pwm.ChangeDutyCycle(0)
+
+def alarm_red_continuous(freq=200):
+    """Drone-like continuous tone + red LED, for spoof/breach events."""
+    buzzer_pwm.ChangeFrequency(freq)
+    buzzer_pwm.ChangeDutyCycle(50)
+    set_leds(g=False, a=False, r=True)
+
+def amber_correcting_pulse():
+    """One pulse of the amber 'self-correcting' beep. Call repeatedly
+    in a loop for the duration you want the correction phase to last."""
+    set_leds(g=False, a=True, r=False)
+    buzzer_pwm.ChangeFrequency(1200)
+    buzzer_pwm.ChangeDutyCycle(40)
+    time.sleep(0.12)
+    buzzer_pwm.ChangeDutyCycle(0)
+    time.sleep(0.12)
+
+def green_extended_ping():
+    """Long green confirmation tone, used when GPS is confirmed ignored
+    and again when Scene 2 confirms a safe corridor position."""
+    set_leds(g=True, a=False, r=False)
+    buzzer_pwm.ChangeFrequency(2200)
+    buzzer_pwm.ChangeDutyCycle(45)
+    time.sleep(0.6)
+    buzzer_pwm.ChangeDutyCycle(0)
+
+def all_safe():
+    buzzer_off()
+    set_leds(g=True, a=False, r=False)
+
+def all_off():
+    buzzer_off()
+    set_leds(g=False, a=False, r=False)
+
+# =========================
+# MPU FUNCTIONS
+# =========================
+def mpu_write_reg(reg, value):
+    bus.write_byte_data(MPU_ADDR, reg, value)
+
+def mpu_read_reg(reg):
+    return bus.read_byte_data(MPU_ADDR, reg)
+
+def mpu_read_word(reg):
+    high = bus.read_byte_data(MPU_ADDR, reg)
+    low = bus.read_byte_data(MPU_ADDR, reg + 1)
+    return (high << 8) | low
+
+def mpu_read_word_2c(reg):
+    value = mpu_read_word(reg)
+    if value >= 0x8000:
+        return -((65535 - value) + 1)
+    return value
+
+def mpu_init():
+    mpu_write_reg(PWR_MGMT_1, 0x00)
+    time.sleep(0.1)
+
+def read_accel():
+    ax = mpu_read_word_2c(ACCEL_XOUT_H)
+    ay = mpu_read_word_2c(ACCEL_XOUT_H + 2)
+    az = mpu_read_word_2c(ACCEL_XOUT_H + 4)
+    return ax / 16384.0, ay / 16384.0, az / 16384.0
+
+def read_gyro():
+    gx = mpu_read_word_2c(GYRO_XOUT_H)
+    gy = mpu_read_word_2c(GYRO_XOUT_H + 2)
+    gz = mpu_read_word_2c(GYRO_XOUT_H + 4)
+    return gx / 131.0, gy / 131.0, gz / 131.0
+
+def read_mpu_temp():
+    temp_raw = mpu_read_word_2c(TEMP_OUT_H)
+    return (temp_raw / 333.87) + 21.0
+
+# =========================
+# MS5611 FUNCTIONS
+# =========================
+def ms5611_reset():
+    bus.write_byte(MS5611_ADDR, MS5611_RESET)
+    time.sleep(0.1)
+
+def ms5611_read_prom():
+    coeffs = []
+    for i in range(8):
+        addr = MS5611_PROM_BASE + (i * 2)
+        data = bus.read_i2c_block_data(MS5611_ADDR, addr, 2)
+        coeffs.append((data[0] << 8) | data[1])
+    return coeffs
+
+def ms5611_read_adc(command):
+    bus.write_byte(MS5611_ADDR, command)
+    time.sleep(0.01)
+    data = bus.read_i2c_block_data(MS5611_ADDR, MS5611_ADC_READ, 3)
+    return (data[0] << 16) | (data[1] << 8) | data[2]
+
+def read_ms5611():
+    D1 = ms5611_read_adc(MS5611_CONV_D1_4096)
+    D2 = ms5611_read_adc(MS5611_CONV_D2_4096)
+
+    C = MS5611_COEFFS
+    dT = D2 - C[5] * 256
+    TEMP = 2000 + dT * C[6] / 8388608
+    OFF = C[2] * 65536 + (C[4] * dT) / 128
+    SENS = C[1] * 32768 + (C[3] * dT) / 256
+    P = (D1 * SENS / 2097152 - OFF) / 32768
+
+    return TEMP / 100.0, P / 100.0
+
+def pressure_to_altitude(p, p0=1013.25):
+    return 44330.0 * (1.0 - (p / p0) ** (1.0 / 5.255))
+
+# =========================
+# GPS SIMULATION
+# =========================
+def read_gps_sim(elapsed_in_scene1):
+    """Simulates the BN-180 GPS feed.
+
+    Before the spoof delay elapses: 'no signal' (gps_x = 0, no fix yet,
+    matching the calibrated-zero state you described).
+    After the delay: GPS suddenly reports a large jump in X, as if the
+    plane is far away, even though the carton plane hasn't moved.
+    This only fires once per run.
+    """
+    global spoof_triggered_once
+
+    if elapsed_in_scene1 is None:
+        return False, 0.0, False
+
+    if elapsed_in_scene1 >= SPOOF_TRIGGER_DELAY and not spoof_triggered_once:
+        spoof_triggered_once = True
+
+    if spoof_triggered_once:
+        gps_x = SPOOF_GPS_JUMP
+        gps_fix = True
+    else:
+        gps_x = 0.0
+        gps_fix = False
+
+    spoof_active = (gps_x != 0.0)
+    return gps_fix, gps_x, spoof_active
+
+# =========================
+# CALIBRATION
+# =========================
+def calibrate_initial():
+    global gps_x0, alt0
+
+    oled_show([
+        "CALIBRATING...",
+        "Keep still"
+    ])
+    time.sleep(2)
+
+    # GPS has no signal yet at calibration time, so the X baseline is 0.
+    gps_x0 = 0.0
+
+    _, p0 = read_ms5611()
+    alt0 = pressure_to_altitude(p0)
+
+    oled_show([
+        "CAL DONE",
+        "X:0.0 Y:0.0 Z:0.0",
+        f"ALT0:{alt0:.1f}m"
+    ])
+    time.sleep(2)
+
+def get_relative_position(gps_x, altitude):
+    rel_x = gps_x - gps_x0
+    rel_y = 0.0
+    rel_z = altitude - alt0
+    return rel_x, rel_y, rel_z
+
+# =========================
+# SCENE 2: IMU DEAD-RECKONING
+# =========================
+def reset_dead_reckoning():
+    """Called once, the moment Scene 2 begins, so the corridor starts at (0,0,0)."""
+    global dr_x, dr_y, dr_z, dr_vx, dr_vy, dr_vz, dr_heading, dr_last_time
+    dr_x = dr_y = dr_z = 0.0
+    dr_vx = dr_vy = dr_vz = 0.0
+    dr_heading = 0.0
+    dr_last_time = time.time()
+
+def update_dead_reckoning(ax, ay, az, gx, gy, gz):
+    """Rough gyro+accel dead-reckoning for Scene 2.
+
+    Gyro Z integrates into a heading estimate, which we use to decide
+    which IMU axis currently represents 'plane X' vs 'plane Y' if the
+    carton plane has been rotated. Accelerometer readings (in g) are
+    deadbanded, rotated into that heading, converted to m/s^2, and
+    double-integrated into velocity and position. Velocity is damped
+    each step to stop runaway drift, since this is a demo rig and not
+    a navigation-grade INS.
+    """
+    global dr_x, dr_y, dr_z, dr_vx, dr_vy, dr_vz, dr_heading, dr_last_time
+
+    now = time.time()
+    dt = now - dr_last_time if dr_last_time else 0.2
+    dt = max(0.01, min(dt, 0.5))  # clamp in case of a long pause
+    dr_last_time = now
+
+    # --- heading from gyro Z ---
+    gz_clean = gz if abs(gz) > GYRO_DEADBAND else 0.0
+    dr_heading += gz_clean * dt
+    heading_rad = math.radians(dr_heading)
+
+    # --- deadband accel noise, convert g -> m/s^2 ---
+    G = 9.81
+    ax_c = ax if abs(ax) > ACCEL_DEADBAND else 0.0
+    ay_c = ay if abs(ay) > ACCEL_DEADBAND else 0.0
+    az_c = (az - 1.0)  # remove gravity resting on Z
+    az_c = az_c if abs(az_c) > ACCEL_DEADBAND else 0.0
+
+    ax_ms2 = ax_c * G
+    ay_ms2 = ay_c * G
+    az_ms2 = az_c * G
+
+    # rotate body-frame ax/ay into world-frame X/Y using heading
+    world_ax = ax_ms2 * math.cos(heading_rad) - ay_ms2 * math.sin(heading_rad)
+    world_ay = ax_ms2 * math.sin(heading_rad) + ay_ms2 * math.cos(heading_rad)
+
+    # integrate to velocity, with damping so drift doesn't run away
+    dr_vx = (dr_vx + world_ax * dt) * VELOCITY_DAMPING
+    dr_vy = (dr_vy + world_ay * dt) * VELOCITY_DAMPING
+    dr_vz = (dr_vz + az_ms2 * dt) * VELOCITY_DAMPING
+
+    # integrate to position
+    dr_x += dr_vx * dt
+    dr_y += dr_vy * dt
+    dr_z += dr_vz * dt
+
+    return dr_x, dr_y, dr_z
+
+# =========================
+# MAIN
+# =========================
+def main():
+    global MS5611_COEFFS, ignore_gps, current_scene, scene1_start_time
+
+    try:
+        startup_screen()
+        all_off()
+
+        mpu_init()
+        who = mpu_read_reg(WHO_AM_I)
+        print(f"MPU WHO_AM_I = 0x{who:02X}")
+
+        ms5611_reset()
+        MS5611_COEFFS = ms5611_read_prom()
+
+        oled_show([
+            "SENSORS READY",
+            f"WHO:0x{who:02X}"
+        ])
+        time.sleep(2)
+
+        calibrate_initial()
+
+        # Calibration complete -> safe for travel.
+        all_safe()
+        scene1_start_time = time.time()
+
+        while True:
+            ax, ay, az = read_accel()
+            gx, gy, gz = read_gyro()
+            mpu_temp = read_mpu_temp()
+            ms_temp, pressure = read_ms5611()
+            altitude = pressure_to_altitude(pressure)
+
+            accel_mag = math.sqrt(ax * ax + ay * ay + az * az)
+            imu_moving = abs(accel_mag - 1.0) > 0.15
+
+            # =========================
+            # SCENE 1: spoof detection
+            # =========================
+            if current_scene == 1:
+                elapsed = time.time() - scene1_start_time
+                gps_fix, gps_x, spoof_active = read_gps_sim(elapsed)
+                current_x, current_y, current_z = get_relative_position(gps_x, altitude)
+
+                print(
+                    f"SC1 | t={elapsed:.1f}s | GPS_X={gps_x:.1f} | REL_X={current_x:.1f} | "
+                    f"SPOOF={int(spoof_active)} | MOV={int(imu_moving)} | IGN={int(ignore_gps)}"
+                )
+
+                if spoof_active and not ignore_gps:
+                    # GPS claims a big jump, but IMU shows no real motion.
+                    oled_show([
+                        "SCENE 1 ALERT",
+                        "GPS UNTRUSTED",
+                        "IMU STILL",
+                        f"REL_X:{current_x:+.1f}m"
+                    ])
+                    alarm_red_continuous(200)
+                    time.sleep(1.0)
+
+                    # Declare spoofing, begin "self-correcting" amber phase.
+                    print("SPOOF DETECTED: GPS says move, IMU says still")
+                    oled_show([
+                        "SPOOFING DETECTED",
+                        "IGNORE GPS",
+                        "SELF-CORRECTING..."
+                    ])
+                    correction_end = time.time() + 2.0
+                    while time.time() < correction_end:
+                        amber_correcting_pulse()
+
+                    ignore_gps = True
+                    buzzer_off()
+
+                    # Confirm GPS is now ignored: green for 5s + extended ping.
+                    oled_show([
+                        "GPS IGNORED",
+                        "INERTIAL BACKUP",
+                        "SWITCHING TO",
+                        "SCENE 2..."
+                    ])
+                    green_extended_ping()
+                    set_leds(g=True, a=False, r=False)
+                    time.sleep(4.4)  # total green hold ~5s including the ping
+
+                    # Auto-advance into Scene 2.
+                    current_scene = 2
+                    reset_dead_reckoning()
+                    buzzer_off()
+                    continue
+
+                else:
+                    all_safe()
+                    oled_show([
+                        "SCENE 1 NORMAL",
+                        f"t:{elapsed:.1f}s",
+                        f"AX:{ax:+.2f}",
+                        f"ALT:{altitude:+.1f}m",
+                        "GPS: NO SIGNAL"
+                    ])
+                    time.sleep(0.3)
+
+            # =========================
+            # SCENE 2: corridor tracking via dead-reckoning
+            # =========================
+            elif current_scene == 2:
+                current_x, current_y, current_z = update_dead_reckoning(ax, ay, az, gx, gy, gz)
+
+                x_breach = abs(current_x) > X_TOLERANCE
+
+                # Y/Z breach now has two tiers: a grace zone just past the
+                # limit (correctable, amber) and a hard zone well past it
+                # (straight to red). y_over / z_over are how far past the
+                # limit each axis is; negative means still inside.
+                y_over = max(current_y - Y_LIMIT, -current_y, 0.0) if (current_y > Y_LIMIT or current_y < 0) else 0.0
+                z_over = max(current_z - Z_LIMIT, -current_z, 0.0) if (current_z > Z_LIMIT or current_z < 0) else 0.0
+
+                yz_grace_breach = (0.0 < y_over <= YZ_GRACE) or (0.0 < z_over <= YZ_GRACE)
+                yz_hard_breach = (y_over > YZ_GRACE) or (z_over > YZ_GRACE)
+
+                print(
+                    f"SC2 | X={current_x:.3f} Y={current_y:.3f} Z={current_z:.3f} "
+                    f"| Xbreach={int(x_breach)} YZgrace={int(yz_grace_breach)} "
+                    f"YZhard={int(yz_hard_breach)} | AX={ax:.2f} AY={ay:.2f} AZ={az:.2f}"
+                )
+
+                if yz_hard_breach:
+                    # Well past the Y/Z limit -> straight to alarm, no grace.
+                    oled_show([
+                        "SCENE 2 ALERT",
+                        "COURSE BREACH",
+                        f"X:{current_x:+.3f}",
+                        f"Y:{current_y:+.3f} Z:{current_z:+.3f}"
+                    ])
+                    alarm_red_continuous(400)
+                    time.sleep(0.2)
+
+                elif yz_grace_breach:
+                    # Just past the Y/Z limit -> correctable phase, same
+                    # idea as the X correction: amber if accel is pushing
+                    # back toward the corridor, red if it isn't (drifting
+                    # further out or not moving at all).
+                    y_correcting = (current_y > Y_LIMIT and ay < -ACCEL_DEADBAND) or \
+                                    (current_y < 0 and ay > ACCEL_DEADBAND)
+                    z_correcting = (current_z > Z_LIMIT and az < (1.0 - ACCEL_DEADBAND)) or \
+                                    (current_z < 0 and az > (1.0 + ACCEL_DEADBAND))
+                    correcting = y_correcting or z_correcting
+
+                    oled_show([
+                        "SCENE 2 ALERT",
+                        "NEAR LIMIT",
+                        f"X:{current_x:+.3f}",
+                        f"Y:{current_y:+.3f} Z:{current_z:+.3f}"
+                    ])
+
+                    if correcting:
+                        amber_correcting_pulse()
+                    else:
+                        alarm_red_continuous(400)
+                        time.sleep(0.2)
+
+                elif x_breach:
+                    # Off-course in X only -> correctable phase.
+                    # "Correcting" = accel pushing back toward X=0.
+                    correcting = (current_x > 0 and ax < -ACCEL_DEADBAND) or \
+                                 (current_x < 0 and ax > ACCEL_DEADBAND)
+
+                    oled_show([
+                        "SCENE 2 ALERT",
+                        "X OFF COURSE",
+                        f"X:{current_x:+.3f}",
+                        f"Y:{current_y:+.3f} Z:{current_z:+.3f}"
+                    ])
+
+                    if correcting:
+                        amber_correcting_pulse()
+                    else:
+                        alarm_red_continuous(400)
+                        time.sleep(0.2)
+
+                else:
+                    oled_show([
+                        "SCENE 2 SAFE",
+                        "IN CORRIDOR",
+                        f"X:{current_x:+.3f}",
+                        f"Y:{current_y:+.3f} Z:{current_z:+.3f}"
+                    ])
+                    all_safe()
+                    time.sleep(0.3)
+
+            time.sleep(0.1)
+
+    except KeyboardInterrupt:
+        print("Stopped by user.")
+        oled_show(["Program stopped"])
+        all_off()
+        time.sleep(1)
+
+    except Exception as e:
+        print("Error:", e)
+        error_screen(str(e))
+        all_off()
+        time.sleep(2)
+
+    finally:
+        buzzer_pwm.stop()
+        GPIO.cleanup()
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,70 @@
+import smbus
+import time
+
+# I2C bus
+bus = smbus.SMBus(1)
+
+# MS5611 I2C address
+MS5611_ADDR = 0x77
+
+# Commands
+RESET = 0x1E
+CONV_D1_4096 = 0x48  # Pressure conversion
+CONV_D2_4096 = 0x58  # Temperature conversion
+ADC_READ = 0x00
+
+# PROM addresses
+PROM_BASE = 0xA0
+
+def reset_sensor():
+    bus.write_byte(MS5611_ADDR, RESET)
+    time.sleep(0.1)
+
+def read_prom():
+    coeffs = []
+    for i in range(0, 8):
+        addr = PROM_BASE + (i * 2)
+        data = bus.read_i2c_block_data(MS5611_ADDR, addr, 2)
+        value = (data[0] << 8) | data[1]
+        coeffs.append(value)
+    return coeffs
+
+def read_adc(command):
+    bus.write_byte(MS5611_ADDR, command)
+    time.sleep(0.01)  # wait for conversion
+    data = bus.read_i2c_block_data(MS5611_ADDR, ADC_READ, 3)
+    return (data[0] << 16) | (data[1] << 8) | data[2]
+
+def read_ms5611():
+    C = read_prom()
+
+    D1 = read_adc(CONV_D1_4096)  # raw pressure
+    D2 = read_adc(CONV_D2_4096)  # raw temperature
+
+    dT = D2 - C[5] * 256
+    TEMP = 2000 + dT * C[6] / 8388608
+
+    OFF = C[2] * 65536 + (C[4] * dT) / 128
+    SENS = C[1] * 32768 + (C[3] * dT) / 256
+
+    P = (D1 * SENS / 2097152 - OFF) / 32768
+
+    temp_c = TEMP / 100.0
+    pressure_mbar = P / 100.0
+
+    return temp_c, pressure_mbar
+
+try:
+    reset_sensor()
+    coeffs = read_prom()
+    print("Calibration coefficients:", coeffs)
+
+    while True:
+        temperature, pressure = read_ms5611()
+        print(f"Temperature: {temperature:.2f} C")
+        print(f"Pressure: {pressure:.2f} mbar")
+        print("-" * 30)
+        time.sleep(1)
+
+except KeyboardInterrupt:
+    print("Stopped by user.")

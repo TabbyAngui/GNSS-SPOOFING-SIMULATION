@@ -1,0 +1,28 @@
+import RPi.GPIO as GPIO
+import time
+
+# GPIO pin setup
+GREEN_LED = 23
+AMBER_LED = 25
+RED_LED = 24
+
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(GREEN_LED, GPIO.OUT)
+GPIO.setup(AMBER_LED, GPIO.OUT)
+GPIO.setup(RED_LED, GPIO.OUT)
+
+def blink_led(pin, blink_time=2, repeat=3):
+    for _ in range(repeat):
+        GPIO.output(pin, GPIO.HIGH)
+        time.sleep(blink_time)
+        GPIO.output(pin, GPIO.LOW)
+        time.sleep(blink_time)
+
+try:
+    # Blink in order: green, amber, red
+    blink_led(GREEN_LED)
+    blink_led(AMBER_LED)
+    blink_led(RED_LED)
+
+finally:
+    GPIO.cleanup()

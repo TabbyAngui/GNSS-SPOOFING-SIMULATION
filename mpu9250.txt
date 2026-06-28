@@ -1,0 +1,88 @@
+import smbus
+import time
+
+# I2C bus (1 for modern Raspberry Pi)
+bus = smbus.SMBus(1)
+
+# MPU I2C address
+MPU_ADDR = 0x68
+
+# Registers
+PWR_MGMT_1   = 0x6B
+WHO_AM_I     = 0x75
+ACCEL_XOUT_H = 0x3B
+TEMP_OUT_H   = 0x41
+GYRO_XOUT_H  = 0x43
+
+def write_reg(reg, value):
+    bus.write_byte_data(MPU_ADDR, reg, value)
+
+def read_reg(reg):
+    return bus.read_byte_data(MPU_ADDR, reg)
+
+def read_word(reg):
+    high = bus.read_byte_data(MPU_ADDR, reg)
+    low = bus.read_byte_data(MPU_ADDR, reg + 1)
+    value = (high << 8) | low
+    return value
+
+def read_word_2c(reg):
+    value = read_word(reg)
+    if value >= 0x8000:
+        return -((65535 - value) + 1)
+    return value
+
+def mpu_init():
+    # Wake up MPU
+    write_reg(PWR_MGMT_1, 0x00)
+    time.sleep(0.1)
+
+def read_accel():
+    ax = read_word_2c(ACCEL_XOUT_H)
+    ay = read_word_2c(ACCEL_XOUT_H + 2)
+    az = read_word_2c(ACCEL_XOUT_H + 4)
+
+    # Default sensitivity: +/-2g => 16384 LSB/g
+    ax_g = ax / 16384.0
+    ay_g = ay / 16384.0
+    az_g = az / 16384.0
+
+    return ax_g, ay_g, az_g
+
+def read_gyro():
+    gx = read_word_2c(GYRO_XOUT_H)
+    gy = read_word_2c(GYRO_XOUT_H + 2)
+    gz = read_word_2c(GYRO_XOUT_H + 4)
+
+    # Default sensitivity: +/-250 deg/s => 131 LSB/(deg/s)
+    gx_dps = gx / 131.0
+    gy_dps = gy / 131.0
+    gz_dps = gz / 131.0
+
+    return gx_dps, gy_dps, gz_dps
+
+def read_temp():
+    temp_raw = read_word_2c(TEMP_OUT_H)
+    temp_c = (temp_raw / 333.87) + 21.0
+    return temp_c
+
+try:
+    mpu_init()
+
+    who_am_i = read_reg(WHO_AM_I)
+    print(f"WHO_AM_I: 0x{who_am_i:02X}")
+
+    while True:
+        ax, ay, az = read_accel()
+        gx, gy, gz = read_gyro()
+        temp = read_temp()
+
+        print(f"Accel [g]  X={ax:.2f}  Y={ay:.2f}  Z={az:.2f}")
+        print(f"Gyro  [d/s] X={gx:.2f}  Y={gy:.2f}  Z={gz:.2f}")
+        print(f"Temp  [C]   {temp:.2f}")
+        print("-" * 40)
+
+        time.sleep(1)
+
+except KeyboardInterrupt:
+    print("Stopped by user.")

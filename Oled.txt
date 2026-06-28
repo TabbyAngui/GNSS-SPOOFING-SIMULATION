@@ -1,0 +1,15 @@
+from luma.core.interface.serial import i2c
+from luma.oled.device import ssd1306
+from luma.core.render import canvas
+import time
+
+OLED_ADDR = 0x3C
+
+serial = i2c(port=1, address=OLED_ADDR)
+oled = ssd1306(serial, width=128, height=64)
+
+with canvas(oled) as draw:
+    draw.text((10, 20), "GNSS Spoofing", fill="white")
+    draw.text((25, 40), "PROJECT", fill="white")
+
+time.sleep(10)
